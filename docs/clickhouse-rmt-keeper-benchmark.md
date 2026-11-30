@@ -35,8 +35,7 @@ sessions. `metadata-groups` controls state size independently from list width.
 
 ## Test result
 
-Test cluster: `11.161.218.98:2181`, `11.161.221.82:2181`, and
-`11.161.221.208:2181`.
+Test cluster: three RaftKeeper nodes in an isolated test environment.
 
 Configuration: 226 workers, pipeline depth 16, 32 metadata groups, 1,000
 children/list, Multi size 5, and 60 seconds. The setup created 96,992 znodes.
@@ -113,10 +112,9 @@ When the snapshot completed, one-second throughput dropped to approximately
 8.2k reads/s and 3.9k writes/s. In the next second, average read/write latency
 reached 86.6/99.9 ms. Client-side p99.9 for the complete run was 761 ms.
 
-The full tree remains under
-`/codex_ch_growth_20260917_024221/rmt-production-profile` so that optimized
-binaries can be compared against exactly the same state without rebuilding the
-tree. Remove `/codex_ch_growth_20260917_024221` after the comparison campaign.
+The full tree was retained during the comparison campaign so that optimized
+binaries could run against exactly the same state without rebuilding it. Remove
+such retained benchmark trees after testing.
 
 ## Backlog mode
 

@@ -117,7 +117,7 @@ def generate_report(output_dir, manifest, return_code):
     for kind in ("all", "reads", "writes"):
         benchmark_results.setdefault(kind, None)
     offered_match = re.search(
-        r"Offered requests qps:([0-9.]+).*?issued:([0-9]+).*?target_qps:([0-9]+).*?"
+        r"Offered requests qps:([0-9.]+).*?issued:([0-9]+).*?issued_qps:([0-9]+).*?target_qps:([0-9]+).*?"
         r"drop_late_requests:(true|false).*?dropped_slots:([0-9]+).*?max_schedule_lag_us:([0-9]+)",
         benchmark_text,
     )
@@ -126,10 +126,11 @@ def generate_report(output_dir, manifest, return_code):
         offered = {
             "qps": float(offered_match.group(1)),
             "issued": int(offered_match.group(2)),
-            "target_qps": int(offered_match.group(3)),
-            "drop_late_requests": offered_match.group(4) == "true",
-            "dropped_slots": int(offered_match.group(5)),
-            "max_schedule_lag_us": int(offered_match.group(6)),
+            "issued_qps": float(offered_match.group(3)),
+            "target_qps": int(offered_match.group(4)),
+            "drop_late_requests": offered_match.group(5) == "true",
+            "dropped_slots": int(offered_match.group(6)),
+            "max_schedule_lag_us": int(offered_match.group(7)),
         }
 
     previous = {}
@@ -143,18 +144,24 @@ def generate_report(output_dir, manifest, return_code):
     first_znode_count = None
     last_znode_count = None
     node_samples = {}
+    monitor_errors = {}
     with (output_dir / "keeper-metrics.csv").open(encoding="utf-8") as metrics_file:
         for row in csv.DictReader(metrics_file):
             host = row["host"]
+            if row["error"]:
+                monitor_errors[host] = row["error"]
+                continue
             required_counters = (
                 "zk_cnt_readlatency",
                 "zk_sum_readlatency",
                 "zk_cnt_updatelatency",
                 "zk_sum_updatelatency",
             )
-            if row["error"]:
-                continue
             elapsed = float(row["elapsed_seconds"])
+            if any(not row[name] for name in required_counters):
+                monitor_errors[host] = "partial metrics sample"
+                previous.pop(host, None)
+                continue
             znode_count = int(row["zk_znode_count"] or 0)
             sample = node_samples.setdefault(host, {"state": "", "max_connections": 0})
             sample["state"] = row["zk_server_state"] or sample["state"]
@@ -238,9 +245,10 @@ def generate_report(output_dir, manifest, return_code):
         "session_timeout_ms": manifest["session_timeout_ms"],
     }
     statistics_complete = all(benchmark_results.values()) and errors_match is not None
-    status = ("complete" if statistics_complete else "incomplete") if return_code == 0 else f"failed (rc={return_code})"
+    status = ("complete" if statistics_complete and not monitor_errors else "incomplete") if return_code == 0 else f"failed (rc={return_code})"
     report = {
         "status": status,
+        "monitor_errors": monitor_errors,
         "root_path": manifest["root_path"],
         "profile": manifest["profile"],
         "parameters": parameters,
@@ -317,6 +325,7 @@ def generate_report(output_dir, manifest, return_code):
         markdown.extend(
             [
                 f"- Offered QPS: {offered['qps']:,.1f} / {offered['target_qps']:,}",
+                f"- Issued QPS: {offered['issued_qps']:,.1f}",
                 f"- Dropped slots: {offered['dropped_slots']:,}",
                 f"- Maximum schedule lag: {offered['max_schedule_lag_us'] / 1000:,.3f} ms",
             ]
@@ -372,6 +381,8 @@ def main():
     }
     if resolved["snapshot_at"] is not None and resolved["snapshot_at"] < 0:
         resolved["snapshot_at"] = None
+    if resolved["create_qps"] > resolved["write_qps"]:
+        parser.error("--create-qps must not exceed --write-qps")
 
     timestamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
     root_name = args.root_name or f"{args.profile}_{timestamp}"

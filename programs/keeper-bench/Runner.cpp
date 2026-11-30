@@ -429,6 +429,7 @@ void Runner::validateClickHouseWorkload(ZooKeeperPtr zk)
 void Runner::shutdownWorkers()
 {
     shutdown.store(true);
+    start.store(true);
     shutdown_cv.notify_all();
 }
 
@@ -523,8 +524,10 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
     String work_path = fmt::format("{}/worker_{}", root_path, thread_idx);
 
     ready_workers.fetch_add(1);
-    while (!start.load() && !shutdown.load())
-        std::this_thread::yield();
+    {
+        std::unique_lock lock(shutdown_mutex);
+        shutdown_cv.wait(lock, [this] { return start.load() || shutdown.load(); });
+    }
 
     std::mt19937 generator{std::random_device{}()};
 
@@ -561,7 +564,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                     static_cast<UInt64>(std::chrono::duration_cast<std::chrono::microseconds>(lag).count()));
                 if (clickhouse_workload.drop_late_requests && lag > request_interval)
                 {
-                    dropped_request_slots.fetch_add(static_cast<UInt64>(lag / request_interval), std::memory_order_relaxed);
+                    dropped_request_slots.fetch_add(static_cast<UInt64>(lag / request_interval) - 1, std::memory_order_relaxed);
                     next_request_time = now;
                 }
             }
@@ -697,7 +700,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
                     submit_request(std::move(create_request));
                 }
             }
-            else if (op == Coordination::OpNum::SimpleList)
+            else if (op == Coordination::OpNum::List)
             {
                 for (size_t i = 0; i < count && !shutdown.load(); ++i)
                 {
@@ -736,7 +739,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
 
         if (delete_node && !shutdown.load())
         {
-            for (size_t i = 0; i <= create_index; ++i)
+            for (size_t i = 0; i <= create_index && !shutdown.load(); ++i)
             {
                 auto delete_request = std::make_shared<Coordination::ZooKeeperRemoveRequest>();
                 delete_request->path = fmt::format("{}/{}_{}", loop_path, path_rand_fill_str, i);
@@ -892,6 +895,7 @@ void Runner::runBenchmark()
     benchmark_start_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     start.store(true);
+    shutdown_cv.notify_all();
     LOG_INFO(logger, "Run benchmark for {} seconds", duration_sec);
     while (!shutdown.load() && benchmark_watch.elapsedSeconds() < duration_sec)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -932,9 +936,10 @@ void Runner::runBenchmark()
     {
         LOG_INFO(
             logger,
-            "Offered requests qps:{:.1f}\tissued:{}\ttarget_qps:{}\tdrop_late_requests:{}\tdropped_slots:{}\tmax_schedule_lag_us:{}",
-            static_cast<double>(issued_requests.load()) / offered_seconds,
+            "Offered requests qps:{:.1f}\tissued:{}\tissued_qps:{:.1f}\ttarget_qps:{}\tdrop_late_requests:{}\tdropped_slots:{}\tmax_schedule_lag_us:{}",
+            static_cast<double>(issued_requests.load() + dropped_request_slots.load()) / offered_seconds,
             issued_requests.load(),
+            static_cast<double>(issued_requests.load()) / offered_seconds,
             clickhouse_workload.target_read_qps + clickhouse_workload.target_write_qps,
             clickhouse_workload.drop_late_requests,
             dropped_request_slots.load(),
@@ -993,7 +998,7 @@ std::pair<Coordination::OpNum, size_t> parsePair(const String & pair_str)
     }
     else if (key == "list")
     {
-        return std::make_pair(Coordination::OpNum::SimpleList, value);
+        return std::make_pair(Coordination::OpNum::List, value);
     }
     else if (key == "get")
     {

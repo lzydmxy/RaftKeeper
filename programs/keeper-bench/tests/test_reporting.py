@@ -86,6 +86,22 @@ class ReportingTests(unittest.TestCase):
         report, _ = self.report(rows)
         self.assertIsNone(report["peak_interval"])
 
+    def test_failed_monitor_sample_marks_complete_client_run_incomplete(self):
+        log = "\n".join(
+            f"Result for {kind} (time unit us) qps:1.0 errors:0 avg:1.0 p50:1.0 p90:1.0 p99:1.0 p999:1.0 cnt:1"
+            for kind in ("all", "reads", "writes")
+        )
+        report, _ = self.report([sample(0, error="timeout")], log, return_code=0)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["monitor_errors"], {"a:2181": "timeout"})
+
+    def test_offered_and_issued_rates_are_distinct(self):
+        log = "Offered requests qps:100.0 issued:80 issued_qps:80.0 target_qps:100 drop_late_requests:true dropped_slots:20 max_schedule_lag_us:1000"
+        report, markdown = self.report([], log)
+        self.assertEqual(report["offered"]["qps"], 100)
+        self.assertEqual(report["offered"]["issued_qps"], 80)
+        self.assertIn("- Issued QPS: 80.0", markdown)
+
     def test_failed_run_has_unavailable_measurements(self):
         report, markdown = self.report([])
         self.assertEqual(report["status"], "failed (rc=1)")

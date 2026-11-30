@@ -113,6 +113,12 @@ class NativeBenchmarkTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("errors:0", result.stdout)
 
+    def test_generic_list_reports_its_wire_opcode(self):
+        result = self.benchmark("--clickhouse-rmt-workload", "false", "--operations", "create:1", "list:1")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("ops: Create:1 List:1", result.stdout)
+        self.assertNotIn("SimpleList", result.stdout)
+
     def test_offered_qps_excludes_inflight_drain(self):
         result = self.benchmark(
             "--clickhouse-rmt-workload", "true", "--workload-root-name", "drain", "--skip-setup", "true",
@@ -155,13 +161,21 @@ class NativeBenchmarkTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0, text)
         offered = re.search(r"Offered requests qps:([0-9.]+)", text)
         issued = re.search(r"Offered requests.*?issued:(\d+)", text)
+        issued_qps = re.search(r"issued_qps:([0-9.]+)", text)
+        dropped = re.search(r"dropped_slots:(\d+)", text)
         elapsed = re.search(r"elapsed_sec: ([0-9.]+)", text)
         self.assertIsNotNone(offered, text)
         self.assertIsNotNone(issued, text)
+        self.assertIsNotNone(issued_qps, text)
+        self.assertIsNotNone(dropped, text)
         self.assertIsNotNone(elapsed, text)
         self.assertAlmostEqual(float(elapsed.group(1)), 1, delta=0.1, msg=text)
-        self.assertAlmostEqual(int(issued.group(1)) / float(elapsed.group(1)), float(offered.group(1)), delta=0.1)
-        self.assertLess(float(offered.group(1)), 1000, text)
+        self.assertAlmostEqual(int(issued.group(1)) / float(elapsed.group(1)), float(issued_qps.group(1)), delta=0.1)
+        self.assertAlmostEqual(
+            (int(issued.group(1)) + int(dropped.group(1))) / float(elapsed.group(1)),
+            float(offered.group(1)), delta=0.1,
+        )
+        self.assertLess(float(issued_qps.group(1)), 1000, text)
 
     def test_retained_requests_include_server_stall_and_pipeline_wait(self):
         command = [

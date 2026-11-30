@@ -1188,7 +1188,20 @@ void ZooKeeper::close()
 void ZooKeeper::executeGenericRequest(const ZooKeeperRequestPtr & request, ResponseCallback callback, WatchCallback watch)
 {
     RequestInfo request_info;
-    request_info.request = request;
+    if (const auto * create = dynamic_cast<const ZooKeeperCreateRequest *>(request.get()); create && create->acls.empty())
+    {
+        auto copy = std::make_shared<ZooKeeperCreateRequest>(*create);
+        copy->acls = default_acls;
+        request_info.request = std::move(copy);
+    }
+    else if (const auto * multi = dynamic_cast<const ZooKeeperMultiRequest *>(request.get()))
+    {
+        auto copy = std::make_shared<ZooKeeperMultiRequest>(multi->requests, default_acls);
+        copy->restored_from_zookeeper_log = multi->restored_from_zookeeper_log;
+        request_info.request = std::move(copy);
+    }
+    else
+        request_info.request = request;
     request_info.callback = std::move(callback);
     request_info.watch = std::move(watch);
     pushRequest(std::move(request_info));
