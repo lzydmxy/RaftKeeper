@@ -96,11 +96,37 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(report["monitor_errors"], {"a:2181": "timeout"})
 
     def test_offered_and_issued_rates_are_distinct(self):
-        log = "Offered requests qps:100.0 issued:80 issued_qps:80.0 target_qps:100 drop_late_requests:true dropped_slots:20 max_schedule_lag_us:1000"
+        log = "Offered requests qps:45000.0 issued:44001 issued_qps:44000.7 target_qps:45000 drop_late_requests:true dropped_slots:999 max_schedule_lag_us:1000"
         report, markdown = self.report([], log)
-        self.assertEqual(report["offered"]["qps"], 100)
-        self.assertEqual(report["offered"]["issued_qps"], 80)
-        self.assertIn("- Issued QPS: 80.0", markdown)
+        self.assertEqual(report["offered"]["qps"], 45000)
+        self.assertEqual(report["offered"]["issued_qps"], 44000.7)
+        self.assertIn("- Issued QPS: 44,000.7", markdown)
+
+    def test_partial_sample_keeps_snapshot_and_znode_accounting(self):
+        rows = [
+            sample(0, snapshots=10, snapshot_ms=1000, blocking_ms=50),
+            sample(1, zk_in_snapshot=1, zk_znode_count=150, snapshots=11, snapshot_ms=1200,
+                   blocking_ms=60, zk_sum_readlatency=""),
+            sample(2, role="standalone", zk_znode_count=160),
+        ]
+        report, _ = self.report(rows)
+        self.assertEqual(report["status"], "failed (rc=1)")
+        self.assertEqual(report["monitor_errors"], {"a:2181": "partial metrics sample"})
+        self.assertEqual(report["snapshot_count"], 1)
+        self.assertEqual(report["snapshot_time_ms"], 200)
+        self.assertEqual(report["snapshot_start_second"], 1)
+        self.assertEqual(report["last_znode_count"], 160)
+
+    def test_partial_sample_missing_znode_count_does_not_reset_growth(self):
+        rows = [
+            sample(0, role="standalone", zk_znode_count=100),
+            sample(1, role="standalone", zk_znode_count="", zk_sum_readlatency=""),
+            sample(2, role="standalone", zk_znode_count=120),
+        ]
+        report, _ = self.report(rows)
+        self.assertEqual(report["first_znode_count"], 100)
+        self.assertEqual(report["last_znode_count"], 120)
+        self.assertEqual(report["monitor_errors"], {"a:2181": "partial metrics sample"})
 
     def test_failed_run_has_unavailable_measurements(self):
         report, markdown = self.report([])

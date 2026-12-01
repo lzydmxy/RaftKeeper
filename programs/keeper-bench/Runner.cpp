@@ -428,8 +428,11 @@ void Runner::validateClickHouseWorkload(ZooKeeperPtr zk)
 
 void Runner::shutdownWorkers()
 {
-    shutdown.store(true);
-    start.store(true);
+    {
+        std::lock_guard lock(shutdown_mutex);
+        shutdown.store(true);
+        start.store(true);
+    }
     shutdown_cv.notify_all();
 }
 
@@ -443,7 +446,6 @@ void Runner::work(ZooKeeperPtr zk, size_t thread_idx)
     catch (...)
     {
         shutdownWorkers();
-        start.store(true);
         std::cerr << getCurrentExceptionMessage(true, true /* check embedded stack trace */) << std::endl;
         throw;
     }
@@ -502,7 +504,7 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
         auto future = promise->get_future();
         // Paced requests include schedule debt and the pipeline-capacity wait above.
         const auto started_at = scheduled_at.value_or(std::chrono::steady_clock::now());
-        Coordination::ResponseCallback callback = [promise, started_at](const Coordination::Response & response)
+        auto callback = [promise, started_at](const Coordination::Response & response)
         {
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started_at);
             promise->set_value({response.error, static_cast<UInt64>(elapsed.count())});
@@ -510,7 +512,46 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
 
         try
         {
-            zk->executeGenericRequest(request, std::move(callback));
+            /// Dispatch to the typed client calls, which handle default ACLs, watch flags,
+            /// operation types, and chroot prefixes correctly. Benchmark uses no watches.
+            switch (request->getOpNum())
+            {
+                case Coordination::OpNum::Create:
+                {
+                    const auto & req = dynamic_cast<const Coordination::ZooKeeperCreateRequest &>(*request);
+                    zk->create(req.path, req.data, req.is_ephemeral, req.is_sequential, req.acls, callback);
+                    break;
+                }
+                case Coordination::OpNum::Multi:
+                {
+                    const auto & req = dynamic_cast<const Coordination::ZooKeeperMultiRequest &>(*request);
+                    zk->multi(req.requests, callback);
+                    break;
+                }
+                case Coordination::OpNum::Get:
+                    zk->get(request->getPath(), callback, {});
+                    break;
+                case Coordination::OpNum::List:
+                    zk->list(request->getPath(), callback, {});
+                    break;
+                case Coordination::OpNum::Exists:
+                    zk->exists(request->getPath(), callback, {});
+                    break;
+                case Coordination::OpNum::Set:
+                {
+                    const auto & req = dynamic_cast<const Coordination::ZooKeeperSetRequest &>(*request);
+                    zk->set(req.path, req.data, req.version, callback);
+                    break;
+                }
+                case Coordination::OpNum::Remove:
+                {
+                    const auto & req = dynamic_cast<const Coordination::ZooKeeperRemoveRequest &>(*request);
+                    zk->remove(req.path, req.version, callback);
+                    break;
+                }
+                default:
+                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Unsupported benchmark operation {}", toString(request->getOpNum()));
+            }
         }
         catch (...)
         {
@@ -748,7 +789,8 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
 
             auto delete_loop_request = std::make_shared<Coordination::ZooKeeperRemoveRequest>();
             delete_loop_request->path = loop_path;
-            submit_request(std::move(delete_loop_request), false);
+            if (!shutdown.load())
+                submit_request(std::move(delete_loop_request), false);
         }
 
         ++loop_index;
@@ -850,7 +892,6 @@ void Runner::runBenchmark()
     catch (...)
     {
         shutdownWorkers();
-        start.store(true);
         pool->wait();
         throw;
     }
@@ -860,7 +901,6 @@ void Runner::runBenchmark()
 
     if (shutdown.load())
     {
-        start.store(true);
         pool->wait();
         throw Exception(ErrorCodes::LOGICAL_ERROR, "A benchmark worker failed during startup");
     }
@@ -886,7 +926,6 @@ void Runner::runBenchmark()
     catch (...)
     {
         shutdownWorkers();
-        start.store(true);
         pool->wait();
         throw;
     }
@@ -894,8 +933,20 @@ void Runner::runBenchmark()
     Stopwatch benchmark_watch;
     benchmark_start_ns.store(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-    start.store(true);
+    {
+        std::lock_guard lock(shutdown_mutex);
+        /// A worker may have failed during the multi-client rendezvous. Do not publish
+        /// the start signal on an already-failed run; workers must observe shutdown.
+        if (!shutdown.load())
+            start.store(true);
+    }
     shutdown_cv.notify_all();
+    if (shutdown.load())
+    {
+        /// Wait outside shutdown_mutex: workers need it to wake and exit.
+        pool->wait();
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A benchmark worker failed before start");
+    }
     LOG_INFO(logger, "Run benchmark for {} seconds", duration_sec);
     while (!shutdown.load() && benchmark_watch.elapsedSeconds() < duration_sec)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

@@ -117,7 +117,7 @@ def generate_report(output_dir, manifest, return_code):
     for kind in ("all", "reads", "writes"):
         benchmark_results.setdefault(kind, None)
     offered_match = re.search(
-        r"Offered requests qps:([0-9.]+).*?issued:([0-9]+).*?issued_qps:([0-9]+).*?target_qps:([0-9]+).*?"
+        r"Offered requests qps:([0-9.]+).*?issued:([0-9]+).*?issued_qps:([0-9.]+).*?target_qps:([0-9]+).*?"
         r"drop_late_requests:(true|false).*?dropped_slots:([0-9]+).*?max_schedule_lag_us:([0-9]+)",
         benchmark_text,
     )
@@ -150,6 +150,7 @@ def generate_report(output_dir, manifest, return_code):
             host = row["host"]
             if row["error"]:
                 monitor_errors[host] = row["error"]
+                previous.pop(host, None)
                 continue
             required_counters = (
                 "zk_cnt_readlatency",
@@ -158,15 +159,12 @@ def generate_report(output_dir, manifest, return_code):
                 "zk_sum_updatelatency",
             )
             elapsed = float(row["elapsed_seconds"])
-            if any(not row[name] for name in required_counters):
-                monitor_errors[host] = "partial metrics sample"
-                previous.pop(host, None)
-                continue
-            znode_count = int(row["zk_znode_count"] or 0)
             sample = node_samples.setdefault(host, {"state": "", "max_connections": 0})
             sample["state"] = row["zk_server_state"] or sample["state"]
-            sample["max_connections"] = max(sample["max_connections"], int(row["zk_num_alive_connections"] or 0))
-            if row["zk_server_state"] in ("leader", "standalone"):
+            if row["zk_num_alive_connections"]:
+                sample["max_connections"] = max(sample["max_connections"], int(row["zk_num_alive_connections"]))
+            if row["zk_znode_count"] and row["zk_server_state"] in ("leader", "standalone"):
+                znode_count = int(row["zk_znode_count"])
                 first_znode_count = znode_count if first_znode_count is None else first_znode_count
                 last_znode_count = znode_count
 
@@ -186,6 +184,7 @@ def generate_report(output_dir, manifest, return_code):
                 snapshot_end = elapsed
 
             if any(not row[name] for name in required_counters):
+                monitor_errors[host] = "partial metrics sample"
                 previous.pop(host, None)
                 continue
 
