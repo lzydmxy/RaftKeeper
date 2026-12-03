@@ -11,6 +11,7 @@
 
 #include <Common/Exception.h>
 #include <Common/Stopwatch.h>
+#include <common/scope_guard.h>
 #include <fmt/format.h>
 
 #include <Service/Crc32.h>
@@ -221,7 +222,7 @@ void KeeperSnapshotStore::appendNodeToBatchV2(
     Coordination::write(node->data, buf);
     if (version == SnapshotVersion::V0)
     {
-        /// Just ignore acls for snapshot V0 /// TODO delete
+        /// V0 stores ACLs inline instead of an acl_id; they are ignored.
         Coordination::ACLs acls;
         Coordination::write(acls, buf);
     }
@@ -493,6 +494,18 @@ void KeeperSnapshotStore::parseObject(KeeperStore & store, String obj_path, Buck
 
         parseBatchHeader(snap_fs, header);
 
+        /// The batch (8-byte header plus body) must fit in the file. Check before allocating
+        /// so a corrupt length cannot trigger a multi-GB allocation. The trailing SnapTail and
+        /// checksum are not counted: headerless V0 objects have neither.
+        if (read_size + SnapshotBatchHeader::HEADER_SIZE + header.data_length > file_size)
+            throw Exception(
+                ErrorCodes::CORRUPTED_SNAPSHOT,
+                "snapshot {} batch length {} exceeds remaining file size (read {} of {})",
+                obj_path,
+                header.data_length,
+                read_size,
+                file_size);
+
         checksum = updateCheckSum(checksum, header.data_crc);
         String body_string(header.data_length, '0');
         char * body_buf = body_string.data();
@@ -708,6 +721,7 @@ void KeeperSnapshotStore::loadObject(ulong obj_id, ptr<buffer> & buffer)
     buffer = buffer::alloc(file_size);
     size_t offset = 0;
     char read_buf[IO_BUFFER_SIZE];
+    SCOPE_EXIT({ ::close(snap_fd); });
     while (offset < file_size)
     {
         int buf_size = IO_BUFFER_SIZE;
@@ -721,13 +735,12 @@ void KeeperSnapshotStore::loadObject(ulong obj_id, ptr<buffer> & buffer)
             throwFromErrno(
                 ErrorCodes::CORRUPTED_SNAPSHOT, "Fail to read snapshot file {}, offset {}, length {}", obj_path, offset, buf_size);
 
-        buffer->put_raw(reinterpret_cast<nuraft::byte *>(read_buf), buf_size);
-        offset += buf_size;
-    }
+        if (ret == 0)
+            throw Exception(
+                ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot file {} truncated: expected {} bytes, got {}", obj_path, file_size, offset);
 
-    if (snap_fd > 0)
-    {
-        ::close(snap_fd);
+        buffer->put_raw(reinterpret_cast<nuraft::byte *>(read_buf), ret);
+        offset += ret;
     }
 
     LOG_INFO(log, "Load object obj_id {}, file_size {}.", obj_id, file_size);
@@ -741,6 +754,7 @@ void KeeperSnapshotStore::saveObject(ulong obj_id, buffer & buffer)
     getObjectPath(obj_id, obj_path);
 
     int snap_fd = openFileForWrite(obj_path);
+    SCOPE_EXIT({ ::close(snap_fd); });
 
     buffer.pos(0);
     size_t offset = 0;
@@ -761,12 +775,7 @@ void KeeperSnapshotStore::saveObject(ulong obj_id, buffer & buffer)
         {
             throwFromErrno(ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR, "Fail to write a snapshot file {}", obj_path);
         }
-        offset += buf_size;
-    }
-
-    if (snap_fd > 0)
-    {
-        ::close(snap_fd);
+        offset += ret;
     }
 
     objects_path[obj_id] = obj_path;
@@ -928,7 +937,8 @@ size_t KeeperSnapshotManager::loadSnapshotMetas()
 
         if (!snapshots.contains(key))
         {
-            ptr<nuraft::cluster_config> config = cs_new<nuraft::cluster_config>(s_obj.log_last_index, s_obj.log_last_index - 1);
+            ptr<nuraft::cluster_config> config = cs_new<nuraft::cluster_config>(
+                s_obj.log_last_index, s_obj.log_last_index == 0 ? 0 : s_obj.log_last_index - 1);
             nuraft::snapshot meta(s_obj.log_last_index, s_obj.log_last_term, config);
             ptr<KeeperSnapshotStore> snap_store = cs_new<KeeperSnapshotStore>(snap_dir, meta, object_node_size);
             snap_store->init(s_obj.create_time);

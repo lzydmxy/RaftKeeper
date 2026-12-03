@@ -43,6 +43,15 @@ cumulative batch checksum (4 bytes). Batch framing keeps the existing encoding.
 
 ## Configuration and upgrades
 
+> **Breaking change for rolling upgrades.** The default `snapshot_format_version`
+> is `4`, and binaries older than this release cannot read V4 snapshots. During a
+> rolling upgrade of an existing cluster you **must** set
+> `snapshot_format_version=2` on every upgraded node **before** restarting it, and
+> keep that setting until all nodes run the new release. Otherwise the first
+> snapshot written by an upgraded node is V4; if that node then goes down, the
+> remaining old nodes cannot load the new snapshot and may fail to start. Only
+> switch to `4` (or remove the setting) after the whole cluster is upgraded.
+
 Under `keeper.raft_settings`:
 
 ```xml
@@ -115,8 +124,10 @@ missing `OBJECTCOUNT`, missing objects and bad checksums fail conversion.
 
 The output directory must not exist, its parent must exist, and input and output
 must not overlap (including aliases through symlinks). Source files are read-only.
-The tool writes to a uniquely named sibling staging directory, reloads and compares
-the complete node and metadata state, then atomically publishes without replacing
+The tool writes to a uniquely named sibling staging directory, then re-reads every
+source and target object and matches their raw batch elements one-to-one, independently
+of the store's snapshot parsers, and loads the target with the store's strict loader.
+Only then does it atomically publish without replacing
 an existing destination. Failures return a nonzero exit status and clean this
 invocation's staging directory. A forced process kill can leave a staging directory;
 it must not be installed as a completed snapshot.
@@ -139,7 +150,9 @@ does not guarantee that a software downgrade is safe.
 
 ## Tests
 
-`SnapshotFormatTest` covers the format matrix and offline converter failure paths.
+`SnapshotFormatTest` covers the format matrix and offline converter failure paths. It also
+downgrades 20,000 nodes with thousands of sessions and ACLs, so the source spans several
+batches of every kind and several data objects.
 `test_snapshot_format_multinode` forces real snapshot installation by stopping a
 follower and compacting the leader's log beyond that follower's position.
 `test_snapshot_downgrade` exercises the CLI and snapshot-only server recovery,

@@ -78,10 +78,12 @@ protected:
         UInt64 index = 77,
         UInt64 term = 7,
         const String & timestamp = "20260915010101",
-        bool async = false)
+        bool async = false,
+        UInt32 object_node_size = 2,
+        UInt32 batch_size = 1)
     {
         auto meta = cs_new<snapshot>(index, term, config, store.getNodesCount());
-        KeeperSnapshotStore writer(path, *meta, 2, 1, format);
+        KeeperSnapshotStore writer(path, *meta, object_node_size, batch_size, format);
         writer.init(timestamp);
         if (async)
         {
@@ -404,6 +406,85 @@ TEST_F(SnapshotFormatTest, DowngradeRoutesPreserveCompleteState)
                         });
                 for (const auto & [path, bytes] : source_bytes)
                     EXPECT_EQ(readFile(path), bytes);
+            }
+        }
+    }
+}
+
+TEST_F(SnapshotFormatTest, DowngradePreservesLargeStateAcrossBatches)
+{
+    /// The small fixtures above never cross a batch or object boundary with realistic batch sizes.
+    /// The source here spans several batches for every metadata kind and three data objects; the
+    /// converter rewrites it with its own default sizes, so the target spans batches but one data object.
+    const int64_t session_base = 1000;
+    for (int64_t i = 0; i < 3000; ++i)
+    {
+        store.addSessionID(session_base + i, 30000 + i);
+        if (i % 3 == 0)
+            store.addSessionAuth(session_base + i, {AuthID{"digest", "user" + std::to_string(i) + ":hash"}});
+    }
+    for (uint64_t i = 1; i <= 1500; ++i)
+    {
+        ACL acl;
+        acl.permissions = ACL::All;
+        acl.scheme = "digest";
+        acl.id = "user" + std::to_string(i) + ":hash";
+        store.addACLs(i, {acl});
+    }
+
+    const int64_t node_session_base = session_base + 3000;
+    setNode(store, "large", "large", false, node_session_base);
+    for (int i = 0; i < 100; ++i)
+        setNode(store, "large/" + std::to_string(i), "dir", false, node_session_base);
+    for (int i = 0; i < 20000; ++i)
+    {
+        auto path = "large/" + std::to_string(i % 100) + "/node" + std::to_string(i);
+        setNode(store, path, String(i % 64, 'x') + std::to_string(i), i % 10 == 0, node_session_base + i % 500);
+        if (i % 4 == 0)
+        {
+            auto node = store.getNode("/" + path);
+            node->acl_id = 1 + i % 1500;
+            store.acl_map.addUsage(node->acl_id);
+        }
+    }
+    /// Creating a node with an ACL list inserts an empty auth entry for its session (KeeperStore.cpp:335).
+    /// Snapshot reads drop empty entries and every ACL check treats absent and empty alike, so drop
+    /// them here to compare the restored store with like for like.
+    for (auto it = store.session_and_auth.begin(); it != store.session_and_auth.end();)
+        it = it->second.empty() ? store.session_and_auth.erase(it) : std::next(it);
+
+    size_t test_case = 0;
+    for (auto format : {SnapshotFormat{SnapshotVersion::V4, SnapshotCodec::None}, SnapshotFormat{SnapshotVersion::V4, SnapshotCodec::Zstd}})
+    {
+        for (bool async : {false, true})
+        {
+            for (auto target : {SnapshotVersion::V2, SnapshotVersion::V3})
+            {
+                SCOPED_TRACE(++test_case);
+                auto case_dir = dir + "/" + std::to_string(test_case);
+                auto paths = writeSource(case_dir + "/source", format, 77, 7, "20260915010101", async, 7000, 500);
+                ASSERT_EQ(paths.size(), 4);
+                auto result = downgradeSnapshot(case_dir + "/source", case_dir + "/output", target);
+                EXPECT_EQ(result.source_version, SnapshotVersion::V4);
+                EXPECT_EQ(result.target_version, target);
+                EXPECT_EQ(result.target_objects, 4);
+
+                KeeperSnapshotManager manager(result.output_dir, 3, 100);
+                ASSERT_EQ(manager.loadSnapshotMetas(), 1);
+                KeeperStore restored(500);
+                manager.parseSnapshot(*manager.lastSnapshot(), restored);
+                checkRestored(restored, target);
+                for (UInt32 bucket = 0; bucket < store.getDataTreeBucketNum(); ++bucket)
+                    store.getDataTree().getMap(bucket).forEach(
+                        [&restored](const String & path, const KeeperNodePtr & expected)
+                        {
+                            auto node = restored.getNode(path);
+                            ASSERT_NE(node, nullptr);
+                            EXPECT_EQ(node->children, expected->children);
+                            EXPECT_EQ(
+                                serializeKeeperNode(path, expected, SnapshotVersion::V2),
+                                serializeKeeperNode(path, node, SnapshotVersion::V2));
+                        });
             }
         }
     }

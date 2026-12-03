@@ -154,7 +154,7 @@ String serializeKeeperNode(const String & path, const ptr<KeeperNode> & node, Sn
 
     if (version == SnapshotVersion::V0)
     {
-        /// Just ignore acls for snapshot V0 which is only used in JD /// TODO delete the compatibility code
+        /// V0 stores ACLs inline instead of an acl_id; they are ignored.
         Coordination::ACLs acls;
         Coordination::write(acls, buf);
     }
@@ -181,7 +181,7 @@ ptr<KeeperNodeWithPath>parseKeeperNode(const String & buf, SnapshotVersion versi
 
     if (version == SnapshotVersion::V0)
     {
-        /// Just ignore acls for snapshot V0 which is only used in JD /// TODO delete the compatibility code
+        /// V0 stores ACLs inline instead of an acl_id; they are ignored.
         Coordination::ACLs acls;
         Coordination::read(acls, in);
     }
@@ -420,7 +420,10 @@ ptr<SnapshotBatchBody> SnapshotBatchBody::parse(const String & data)
     readIntBinary(element_count, in);
     if (element_count < 0 || static_cast<size_t>(element_count) > in.available() / sizeof(int32_t))
         throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Invalid snapshot batch element count {}", element_count);
-    batch_body->elements.reserve(element_count);
+    /// No reserve(element_count): a corrupt count up to the upper bound above would
+    /// over-allocate ~8x the input size. Amortized growth keeps allocation proportional
+    /// to the elements actually parsed, and the per-element size check below rejects
+    /// truncated input on the first bogus entry.
     for (int i = 0; i < element_count; i++)
     {
         int32_t element_size;

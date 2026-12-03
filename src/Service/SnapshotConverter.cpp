@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <unistd.h>
 
 #include <Service/SnapshotConverter.h>
@@ -18,16 +19,21 @@
 
 #include <Common/Exception.h>
 #include <Common/IO/ReadBufferFromFile.h>
+#include <Common/IO/ReadBufferFromMemory.h>
 #include <Common/IO/ReadHelpers.h>
 #include <common/scope_guard.h>
 
+#include <Service/Crc32.h>
 #include <Service/NuRaftLogSnapshot.h>
+#include <Service/ZstdLogCodec.h>
+#include <ZooKeeper/ZooKeeperIO.h>
 
 namespace RK
 {
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CHECKSUM_DOESNT_MATCH;
     extern const int CORRUPTED_SNAPSHOT;
     extern const int CANNOT_WRITE_TO_FILE_DESCRIPTOR;
     extern const int NOT_IMPLEMENTED;
@@ -81,27 +87,143 @@ namespace
         return snapshots;
     }
 
-    void verifyState(KeeperStore & source, KeeperStore & output)
-    {
-        if (source.getNodesCount() != output.getNodesCount() || source.getZxid() != output.getZxid()
-            || source.getSessionIDCounter() != output.getSessionIDCounter()
-            || source.getSessionAndTimeOut() != output.getSessionAndTimeOut() || source.getSessionAndAuth() != output.getSessionAndAuth()
-            || source.getEphemerals() != output.getEphemerals() || source.getACLMap().getMapping() != output.getACLMap().getMapping())
-            throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Converted snapshot metadata differs from source");
+    /// Batch elements of one snapshot, grouped by batch type. Node, session, ACL and counter elements
+    /// are encoded identically in V2-V4, so the source and the target must hold the same elements.
+    using RawElements = std::map<SnapshotBatchType, std::multiset<String>>;
 
-        for (UInt32 bucket = 0; bucket < source.getDataTreeBucketNum(); ++bucket)
+    /// Walks every object of one snapshot without the store's node/session/ACL parsers, so a bug in
+    /// those parsers cannot make a wrong source and a wrong target compare equal. Batch framing, batch
+    /// CRCs, the tail checksum and OBJECTCOUNT are re-checked here as well. OBJECTCOUNT is the only
+    /// element that must differ between source and target, so it is validated and not reported.
+    template <typename OnElement>
+    void walkSnapshot(const std::map<UInt64, String> & objects, OnElement && on_element)
+    {
+        for (const auto & [id, path] : objects)
         {
-            source.getDataTree().getMap(bucket).forEach(
-                [&output](const String & path, const KeeperNodePtr & node)
+            ReadBufferFromFile in(path);
+            auto file_size = std::filesystem::file_size(path);
+            UInt64 magic;
+            readIntBinary(magic, in);
+            if (!isSnapshotFileHeader(magic))
+                throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot object {} has no file header", path);
+            auto format = readSnapshotFormat(in);
+
+            UInt32 checksum = 0;
+            while (true)
+            {
+                if (in.eof())
+                    throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot object {} has no tail", path);
+
+                auto batch_offset = in.getPosition();
+                readIntBinary(magic, in);
+                if (isSnapshotFileTail(magic))
                 {
-                    auto restored = output.getNode(path);
-                    /// KeeperNode/Stat equality does not compare every Stat field. Compare their complete
-                    /// serialized representation instead, plus the separately reconstructed children set.
-                    if (!restored || node->children != restored->children
-                        || serializeKeeperNode(path, node, SnapshotVersion::V2) != serializeKeeperNode(path, restored, SnapshotVersion::V2))
-                        throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Converted snapshot node differs from source: {}", path);
-                });
+                    UInt32 file_checksum;
+                    readIntBinary(file_checksum, in);
+                    if (file_checksum != checksum)
+                        throw Exception(ErrorCodes::CHECKSUM_DOESNT_MATCH, "Snapshot object {} checksum doesn't match", path);
+                    break;
+                }
+                in.seek(batch_offset, SEEK_SET);
+
+                UInt32 data_length;
+                UInt32 data_crc;
+                readIntBinary(data_length, in);
+                readIntBinary(data_crc, in);
+                /// Every batch is followed by at least the 8-byte tail and the 4-byte checksum.
+                if (static_cast<UInt64>(in.getPosition()) + data_length + 12 > file_size)
+                    throw Exception(
+                        ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot object {} batch length {} exceeds file size {}", path, data_length, file_size);
+
+                String body(data_length, '\0');
+                in.readStrict(body.data(), data_length);
+                if (!verifyCRC32(body.data(), data_length, data_crc))
+                    throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot object {} batch crc doesn't match", path);
+                checksum = updateCheckSum(checksum, data_crc);
+
+                if (format.codec == SnapshotCodec::Zstd)
+                {
+                    auto raw = ZstdLogCodec::decompress(body.data(), body.size());
+                    body.assign(reinterpret_cast<const char *>(raw->data_begin()), raw->size());
+                }
+
+                ReadBufferFromMemory body_in(body.data(), body.size());
+                int32_t type;
+                int32_t count;
+                readIntBinary(type, body_in);
+                readIntBinary(count, body_in);
+                if (type < 0 || type > static_cast<int32_t>(SnapshotBatchType::SNAPSHOT_TYPE_ACLMAP) || count < 0
+                    || static_cast<size_t>(count) > body_in.available() / sizeof(int32_t))
+                    throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot object {} has an invalid batch header", path);
+
+                for (int32_t i = 0; i < count; ++i)
+                {
+                    int32_t element_size;
+                    readIntBinary(element_size, body_in);
+                    if (element_size < 0 || static_cast<size_t>(element_size) > body_in.available())
+                        throw Exception(ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot object {} has an invalid batch element size", path);
+                    String element(element_size, '\0');
+                    body_in.readStrict(element.data(), element_size);
+
+                    if (static_cast<SnapshotBatchType>(type) == SnapshotBatchType::SNAPSHOT_TYPE_UINTMAP)
+                    {
+                        ReadBufferFromMemory element_in(element.data(), element.size());
+                        String key;
+                        int64_t value;
+                        Coordination::read(key, element_in);
+                        Coordination::read(value, element_in);
+                        if (key == "OBJECTCOUNT")
+                        {
+                            if (value != static_cast<int64_t>(objects.size()))
+                                throw Exception(
+                                    ErrorCodes::CORRUPTED_SNAPSHOT,
+                                    "Snapshot object {} reports {} objects, found {}",
+                                    path,
+                                    value,
+                                    objects.size());
+                            continue;
+                        }
+                    }
+                    on_element(static_cast<SnapshotBatchType>(type), std::move(element));
+                }
+                if (body_in.available() != 0)
+                    throw Exception(
+                        ErrorCodes::CORRUPTED_SNAPSHOT, "Snapshot object {} has {} bytes after the last batch element", path, body_in.available());
+            }
         }
+    }
+
+    /// Matches every target element with a source element of the same batch type. This is exact and
+    /// independent of the store's parsers; it does not depend on element order or object layout.
+    void verifyElements(const std::map<UInt64, String> & source, const std::map<UInt64, String> & target)
+    {
+        RawElements expected;
+        walkSnapshot(source, [&](SnapshotBatchType type, String && element) { expected[type].insert(std::move(element)); });
+
+        walkSnapshot(
+            target,
+            [&](SnapshotBatchType type, String && element)
+            {
+                auto type_it = expected.find(type);
+                if (type_it == expected.end())
+                    throw Exception(
+                        ErrorCodes::CORRUPTED_SNAPSHOT, "Converted snapshot has unexpected batch type {}", static_cast<int32_t>(type));
+                auto element_it = type_it->second.find(element);
+                if (element_it == type_it->second.end())
+                    throw Exception(
+                        ErrorCodes::CORRUPTED_SNAPSHOT,
+                        "Converted snapshot has an element missing from the source (batch type {})",
+                        static_cast<int32_t>(type));
+                type_it->second.erase(element_it);
+            });
+
+        for (const auto & [type, elements] : expected)
+            if (!elements.empty())
+                throw Exception(
+                    ErrorCodes::CORRUPTED_SNAPSHOT,
+                    "Converted snapshot is missing {} element(s) of batch type {}",
+                    elements.size(),
+                    static_cast<int32_t>(type));
     }
 
     void publishDirectory(const String & source, const String & destination)
@@ -132,16 +254,16 @@ downgradeSnapshot(const String & input_dir, const String & output_dir, SnapshotV
 
     auto input = fs::canonical(input_dir);
     auto requested_output = fs::absolute(output_dir);
+    /// Strip trailing slashes so "dir/" and "dir" behave identically.
     while (requested_output != requested_output.root_path() && requested_output.filename().empty())
         requested_output = requested_output.parent_path();
     auto output = fs::weakly_canonical(requested_output);
-    while (output != output.root_path() && output.filename().empty())
-        output = output.parent_path();
     if (!fs::is_directory(input) || !fs::is_directory(output.parent_path()))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Input and output parent must be existing directories");
     if (isWithin(input, output) || isWithin(output, input))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Input and output directories must not overlap");
-    if (fs::exists(fs::symlink_status(requested_output)) || fs::is_symlink(fs::symlink_status(requested_output)))
+    /// exists(symlink_status) is true for symlinks (even dangling ones), so it covers both cases.
+    if (fs::exists(fs::symlink_status(requested_output)))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Output directory must not exist: {}", output_dir);
 
     auto snapshots = findSnapshots(input);
@@ -208,9 +330,10 @@ downgradeSnapshot(const String & input_dir, const String & output_dir, SnapshotV
     KeeperSnapshotStore writer(staging, meta, MAX_OBJECT_NODE_SIZE, SAVE_BATCH_SIZE, target_version);
     writer.init(identity.create_time);
     auto count = writer.createObjects(store, store.getZxid(), store.getSessionIDCounter());
+    verifyElements(source.objects, writer.getObjectPaths());
+    /// The converted snapshot must still pass the store's own strict load.
     KeeperStore restored(500);
     writer.loadLatestSnapshot(restored, /*require_complete_state=*/true);
-    verifyState(store, restored);
     publishDirectory(staging, output.string());
     published = true;
     return {
