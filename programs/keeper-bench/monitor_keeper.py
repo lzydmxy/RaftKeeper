@@ -220,6 +220,11 @@ def run_benchmark(args):
             monitor(args, stop_event)
         except Exception as exception:
             monitor_errors.append(exception)
+            # A benchmark prints nothing between the start marker and its results, so the
+            # read loop below cannot notice a dead monitor until the run ends. Terminate
+            # the child to unblock the loop and stop issuing requests.
+            if process is not None and process.poll() is None:
+                process.terminate()
 
     benchmark_output = open(args.benchmark_output, "w", encoding="utf-8") if args.benchmark_output else None
     process = None

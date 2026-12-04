@@ -369,6 +369,8 @@ void Runner::setupClickHouseWorkload(ZooKeeperPtr zk)
             auto request = std::make_shared<Coordination::CreateRequest>();
             request->path = path;
             request->data = data;
+            /// Resuming a prefilled tree must not replay every existing node one by one.
+            request->not_exists = true;
             requests.emplace_back(std::move(request));
             if (requests.size() == CREATE_BATCH_SIZE)
             {
@@ -471,6 +473,8 @@ void Runner::workImpl(ZooKeeperPtr zk, size_t thread_idx)
     auto collect_request = [&](InFlightRequest & in_flight_request)
     {
         auto result = in_flight_request.future.get();
+        /// exists answers "is the node present": ZNONODE is a valid observation there,
+        /// while the same error from get/list means the workload lost a node.
         if (result.error != Coordination::Error::ZOK
             && !(result.error == Coordination::Error::ZNONODE
                  && in_flight_request.request->getOpNum() == Coordination::OpNum::Exists))

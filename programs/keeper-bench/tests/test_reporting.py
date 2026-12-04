@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -226,10 +227,14 @@ class BenchmarkProcessTests(unittest.TestCase):
         with patch.object(monitor_keeper, "monitor", fail_monitor), patch.object(
             monitor_keeper.subprocess, "Popen", wraps=monitor_keeper.subprocess.Popen
         ) as popen:
+            started = time.monotonic()
             return_code = monitor_keeper.run_benchmark(args)
+            elapsed = time.monotonic() - started
             process = popen.return_value
         self.assertNotEqual(return_code, 0)
         self.assertIsNotNone(process.poll())
+        # The child sleeps for 60s without printing; a failed monitor must not wait for it.
+        self.assertLess(elapsed, 15)
 
     def test_monitor_timeout_fails(self):
         monitor_thread = unittest.mock.Mock()
