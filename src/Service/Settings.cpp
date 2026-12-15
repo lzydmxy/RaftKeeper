@@ -104,6 +104,11 @@ void RaftSettings::loadFromConfig(const String & config_elem, const Poco::Util::
 
         if (log_compression != "none" && log_compression != "zstd")
             LOG_WARNING(log, "Unknown log_compression '{}' — valid values are 'none' and 'zstd'. Falling back to no compression.", log_compression);
+        if (snapshot_compression != "none" && snapshot_compression != "zstd")
+            LOG_WARNING(
+                log,
+                "Unknown snapshot_compression '{}' — valid values are 'none' and 'zstd'. Falling back to no compression.",
+                snapshot_compression);
         getSnapshotFormat();
     }
     catch (Exception & e)
@@ -116,8 +121,8 @@ void RaftSettings::loadFromConfig(const String & config_elem, const Poco::Util::
 
 SnapshotFormat RaftSettings::getSnapshotFormat() const
 {
-    if (snapshot_compression != "none" && snapshot_compression != "zstd")
-        throw Exception(ErrorCodes::ILLEGAL_SETTING_VALUE, "snapshot_compression must be 'none' or 'zstd'");
+    /// Unknown compression values keep the historical warning-and-fallback behavior
+    /// (see loadFromConfig) instead of preventing an existing server from starting.
     auto codec = snapshot_compression == "zstd" ? SnapshotCodec::Zstd : SnapshotCodec::None;
     if (snapshot_format_version == 2)
         return SnapshotFormat(codec == SnapshotCodec::Zstd ? SnapshotVersion::V3 : SnapshotVersion::V2);

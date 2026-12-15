@@ -298,7 +298,7 @@ else:
         content[8] = 3
     else:
         offset = {'version': 8, 'codec': 9, 'flags': 10, 'reserved': 12,
-                  'metadata_crc': 24, 'data_crc': 24}[fault]
+                  'metadata_crc': 20, 'data_crc': 20}[fault]
         content[offset] ^= 255
     path.write_bytes(content)
 """

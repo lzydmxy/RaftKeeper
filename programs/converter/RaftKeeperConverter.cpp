@@ -61,11 +61,14 @@ int mainEntryRaftKeeperConverter(int argc, char ** argv)
             auto target = options["target-snapshot-version"].as<unsigned>();
             if (target != 2 && target != 3)
                 throw po::error("--target-snapshot-version must be 2 or 3");
+            std::optional<std::string> snapshot_prefix;
+            if (options.count("snapshot-prefix"))
+                snapshot_prefix = options["snapshot-prefix"].as<std::string>();
             auto result = downgradeSnapshot(
                 options["raftkeeper-snapshots-dir"].as<std::string>(),
                 options["output-dir"].as<std::string>(),
                 static_cast<SnapshotVersion>(target),
-                options.count("snapshot-prefix") ? options["snapshot-prefix"].as<std::string>() : "");
+                snapshot_prefix);
             std::cout << "Converted " << result.prefix << " (term=" << result.term << ", log_index=" << result.log_index << ") "
                       << toString(result.source_version) << " -> " << toString(result.target_version)
                       << ", objects=" << result.source_objects << " -> " << result.target_objects << ", output=" << result.output_dir

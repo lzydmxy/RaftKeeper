@@ -76,7 +76,7 @@ def test_v4_snapshot_install_after_log_compaction(started_cluster, codec, asynch
         assert reader.get_acls("/private")[0] == private_acl
         assert reader.get("/ephemeral")[1].ephemeralOwner == client.client_id[0]
         wait_until(lambda: applied_snapshot_since(lagging, log_position, snapshot_index))
-        assert log_info(lagging)["last_snapshot_idx"] >= snapshot_index
+        wait_until(lambda: log_info(lagging)["last_snapshot_idx"] >= snapshot_index)
         assert_snapshot_files(manifest(lagging, root + "/snapshots"), 4, codec)
         client.stop()
         client.close()

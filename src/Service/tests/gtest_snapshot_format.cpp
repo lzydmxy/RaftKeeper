@@ -351,7 +351,8 @@ TEST_F(SnapshotFormatTest, FormatSelectionDefaultsToV4)
     EXPECT_THROW(settings->getSnapshotFormat(), RK::Exception);
     settings->snapshot_format_version = 4;
     settings->snapshot_compression = "unknown";
-    EXPECT_THROW(settings->getSnapshotFormat(), RK::Exception);
+    EXPECT_EQ(settings->getSnapshotFormat().version, SnapshotVersion::V4);
+    EXPECT_EQ(settings->getSnapshotFormat().codec, SnapshotCodec::None);
     EXPECT_THROW((SnapshotFormat{SnapshotVersion::V2, SnapshotCodec::Zstd}.validate()), RK::Exception);
 }
 
@@ -500,6 +501,40 @@ TEST_F(SnapshotFormatTest, DowngradeSelectsLatestOrExplicitPrefix)
     auto earlier = downgradeSnapshot(dir + "/source", dir + "/earlier", SnapshotVersion::V2, "snapshot_20260915010101_7_77");
     EXPECT_EQ(earlier.log_index, 77);
     EXPECT_THROW(downgradeSnapshot(dir + "/source", dir + "/missing", SnapshotVersion::V2, "missing"), RK::Exception);
+    EXPECT_THROW(downgradeSnapshot(dir + "/source", dir + "/empty", SnapshotVersion::V2, String{}), RK::Exception);
+    EXPECT_FALSE(std::filesystem::exists(dir + "/empty"));
+}
+
+TEST_F(SnapshotFormatTest, DowngradeAcceptsArbitraryTimestamp)
+{
+    writeSource(dir + "/source", SnapshotVersion::V4, 77, 7, "case1");
+    auto result = downgradeSnapshot(dir + "/source", dir + "/output", SnapshotVersion::V2);
+    EXPECT_EQ(result.prefix, "snapshot_case1_7_77");
+    EXPECT_EQ(result.log_index, 77);
+    EXPECT_TRUE(std::filesystem::exists(dir + "/output/snapshot_case1_7_77_1"));
+}
+
+TEST_F(SnapshotFormatTest, DowngradeReportsCanonicalPrefixForPaddedInput)
+{
+    auto paths = writeSource(dir + "/source", SnapshotVersion::V4);
+    for (const auto & [id, path] : paths)
+        std::filesystem::rename(path, dir + "/source/snapshot_20260915010101_007_077_" + std::to_string(id));
+    auto result = downgradeSnapshot(dir + "/source", dir + "/output", SnapshotVersion::V2);
+    EXPECT_EQ(result.prefix, "snapshot_20260915010101_7_77");
+    EXPECT_EQ(result.term, 7);
+    EXPECT_EQ(result.log_index, 77);
+    EXPECT_TRUE(std::filesystem::exists(dir + "/output/snapshot_20260915010101_7_77_1"));
+}
+
+TEST_F(SnapshotFormatTest, DowngradeExplicitPrefixIgnoresUnselectedSnapshotErrors)
+{
+    writeSource(dir + "/source", SnapshotVersion::V4);
+    auto newer = writeSource(dir + "/source", SnapshotVersion::V4, 88, 8, "20260915020202");
+    std::filesystem::copy_file(newer.at(1), newer.at(1).substr(0, newer.at(1).rfind('_')) + "_01");
+    writeFile(dir + "/source/snapshot_broken", "not a snapshot");
+    auto result = downgradeSnapshot(dir + "/source", dir + "/output", SnapshotVersion::V2, "snapshot_20260915010101_7_77");
+    EXPECT_EQ(result.log_index, 77);
+    EXPECT_TRUE(std::filesystem::exists(dir + "/output/snapshot_20260915010101_7_77_1"));
 }
 
 TEST_F(SnapshotFormatTest, DowngradeNeverFallsBackToOlderSnapshot)
@@ -612,7 +647,8 @@ TEST_F(SnapshotFormatTest, DowngradeRejectsAmbiguousAndDuplicateObjects)
     EXPECT_NO_THROW(downgradeSnapshot(dir + "/source", dir + "/explicit", SnapshotVersion::V2, "snapshot_20260915010101_7_77"));
     auto duplicate = paths.at(1).substr(0, paths.at(1).rfind('_')) + "_01";
     std::filesystem::copy_file(paths.at(1), duplicate);
-    EXPECT_THROW(downgradeSnapshot(dir + "/source", dir + "/duplicate", SnapshotVersion::V2), RK::Exception);
+    EXPECT_THROW(
+        downgradeSnapshot(dir + "/source", dir + "/duplicate", SnapshotVersion::V2, "snapshot_20260915010101_7_77"), RK::Exception);
 }
 
 TEST_F(SnapshotFormatTest, DowngradeRejectsInvalidTargetsAndOverlappingDirectories)

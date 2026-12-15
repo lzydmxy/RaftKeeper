@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include <Service/SnapshotCommon.h>
 
 namespace RK
@@ -20,6 +22,10 @@ struct SnapshotConversionResult
 /// Offline, lossless downgrade of one complete RaftKeeper snapshot into a new directory.
 /// The caller must provide a stable source (stopped server or an immutable backup).
 SnapshotConversionResult
-downgradeSnapshot(const String & input_dir, const String & output_dir, SnapshotVersion target_version, const String & snapshot_prefix = "");
+downgradeSnapshot(
+    const String & input_dir,
+    const String & output_dir,
+    SnapshotVersion target_version,
+    const std::optional<String> & snapshot_prefix = std::nullopt);
 
 }

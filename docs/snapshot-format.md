@@ -62,7 +62,8 @@ Under `keeper.raft_settings`:
 `snapshot_format_version` accepts `2` or `4`. The default is `4`; compression
 defaults to `none`. Both compression choices write V4; only the codec byte differs.
 Explicit format `2` preserves legacy writing: `none` writes V2 and `zstd` writes V3.
-Invalid values are rejected.
+Invalid `snapshot_format_version` values are rejected; unknown `snapshot_compression`
+values log a warning and fall back to `none`.
 
 While old servers remain in a cluster, explicitly configure format `2` on upgraded
 servers. Use format `4` only after all snapshot consumers support it. The new
@@ -127,8 +128,11 @@ must not overlap (including aliases through symlinks). Source files are read-onl
 The tool writes to a uniquely named sibling staging directory, then re-reads every
 source and target object and matches their raw batch elements one-to-one, independently
 of the store's snapshot parsers, and loads the target with the store's strict loader.
-Only then does it atomically publish without replacing
-an existing destination. Failures return a nonzero exit status and clean this
+Only then does it publish without replacing an existing destination, using an
+atomic no-replace rename where supported; on platforms or filesystems without it
+(for example FreeBSD, NFS or FUSE), publication checks that the destination does
+not exist and then renames, which is not atomic against concurrent writers.
+Failures return a nonzero exit status and clean this
 invocation's staging directory. A forced process kill can leave a staging directory;
 it must not be installed as a completed snapshot.
 The output directory belongs to the converter's user and is initially private

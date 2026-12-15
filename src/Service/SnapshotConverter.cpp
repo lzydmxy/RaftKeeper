@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
@@ -6,6 +7,7 @@
 #include <optional>
 #include <set>
 #include <unistd.h>
+#include <vector>
 
 #include <Service/SnapshotConverter.h>
 #ifdef __linux__
@@ -36,7 +38,6 @@ namespace ErrorCodes
     extern const int CHECKSUM_DOESNT_MATCH;
     extern const int CORRUPTED_SNAPSHOT;
     extern const int CANNOT_WRITE_TO_FILE_DESCRIPTOR;
-    extern const int NOT_IMPLEMENTED;
 }
 
 namespace
@@ -53,22 +54,22 @@ namespace
         return std::mismatch(parent.begin(), parent.end(), path.begin(), path.end()).first == parent.end();
     }
 
-    std::map<String, SourceSnapshot> findSnapshots(const std::filesystem::path & input)
+    SourceSnapshot parseSnapshot(const String & prefix, const std::vector<std::filesystem::path> & entries)
     {
-        std::map<String, SourceSnapshot> snapshots;
-        for (const auto & entry : std::filesystem::directory_iterator(input))
+        SourceSnapshot snapshot;
+        for (const auto & path : entries)
         {
-            auto name = entry.path().filename().string();
-            if (!name.starts_with("snapshot_"))
-                continue;
-            if (entry.is_symlink() || !entry.is_regular_file())
-                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Snapshot object must be a regular file: {}", entry.path().string());
+            const auto name = path.filename().string();
+            auto status = std::filesystem::symlink_status(path);
+            if (std::filesystem::is_symlink(status) || !std::filesystem::is_regular_file(status))
+                throw Exception(ErrorCodes::BAD_ARGUMENTS, "Snapshot object must be a regular file: {}", path.string());
 
             Strings tokens;
             splitInto<'_'>(tokens, name);
             if ((tokens.size() != 4 && tokens.size() != 5) || tokens[1].empty())
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid snapshot filename {}", name);
-            for (size_t i = 1; i < tokens.size(); ++i)
+            /// tokens[1] is create_time and may be any nonempty string.
+            for (size_t i = 2; i < tokens.size(); ++i)
             {
                 UInt64 value;
                 auto [end, error] = std::from_chars(tokens[i].data(), tokens[i].data() + tokens[i].size(), value);
@@ -78,12 +79,32 @@ namespace
             SnapObject identity;
             if (!identity.parseInfoFromObjectName(name) || identity.object_id == 0)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid snapshot filename {}", name);
-            auto prefix = name.substr(0, name.rfind('_'));
-            auto & snapshot = snapshots[prefix];
             snapshot.identity = identity;
-            if (!snapshot.objects.emplace(identity.object_id, entry.path().string()).second)
+            if (!snapshot.objects.emplace(identity.object_id, path.string()).second)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Duplicate snapshot object {} for {}", identity.object_id, prefix);
         }
+        return snapshot;
+    }
+
+    std::map<String, SourceSnapshot> findSnapshots(const std::filesystem::path & input, const std::optional<String> & only_prefix)
+    {
+        /// Group raw names first: an explicit prefix selection must not be blocked by
+        /// malformed, symlinked or duplicate objects in unrelated snapshots.
+        std::map<String, std::vector<std::filesystem::path>> grouped;
+        for (const auto & entry : std::filesystem::directory_iterator(input))
+        {
+            auto name = entry.path().filename().string();
+            if (!name.starts_with("snapshot_"))
+                continue;
+            auto prefix = name.substr(0, name.rfind('_'));
+            if (only_prefix && prefix != *only_prefix)
+                continue;
+            grouped[prefix].push_back(entry.path());
+        }
+
+        std::map<String, SourceSnapshot> snapshots;
+        for (const auto & [prefix, entries] : grouped)
+            snapshots.emplace(prefix, parseSnapshot(prefix, entries));
         return snapshots;
     }
 
@@ -229,22 +250,46 @@ namespace
     void publishDirectory(const String & source, const String & destination)
     {
 #ifdef __linux__
-        if (::syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) != 0)
+        if (::syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) == 0)
+            return;
+        if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS)
             throwFromErrno(
                 "Cannot publish converted snapshot without overwriting " + destination, ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR);
 #elif defined(__APPLE__)
-        if (::renamex_np(source.c_str(), destination.c_str(), RENAME_EXCL) != 0)
+        if (::renamex_np(source.c_str(), destination.c_str(), RENAME_EXCL) == 0)
+            return;
+        if (errno != EINVAL && errno != ENOTSUP && errno != ENOSYS)
             throwFromErrno(
                 "Cannot publish converted snapshot without overwriting " + destination, ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR);
-#else
-        throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Atomic no-replace snapshot publication is not supported on this platform");
 #endif
+        /// Fallback for platforms or filesystems without no-replace rename (FreeBSD, NFS, FUSE).
+        /// The existence check and rename are not atomic against concurrent writers.
+        std::error_code ec;
+        auto status = std::filesystem::symlink_status(destination, ec);
+        if (ec)
+            throw Exception(
+                ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR,
+                "Cannot inspect converted snapshot destination {}: {}",
+                destination,
+                ec.message());
+        if (std::filesystem::exists(status))
+            throw Exception(ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR, "Destination already exists: {}", destination);
+        std::filesystem::rename(source, destination, ec);
+        if (ec)
+            throw Exception(
+                ErrorCodes::CANNOT_WRITE_TO_FILE_DESCRIPTOR,
+                "Cannot publish converted snapshot to {}: {}",
+                destination,
+                ec.message());
     }
 
 }
 
-SnapshotConversionResult
-downgradeSnapshot(const String & input_dir, const String & output_dir, SnapshotVersion target_version, const String & snapshot_prefix)
+SnapshotConversionResult downgradeSnapshot(
+    const String & input_dir,
+    const String & output_dir,
+    SnapshotVersion target_version,
+    const std::optional<String> & snapshot_prefix)
 {
     namespace fs = std::filesystem;
     if (target_version != SnapshotVersion::V2 && target_version != SnapshotVersion::V3)
@@ -266,15 +311,17 @@ downgradeSnapshot(const String & input_dir, const String & output_dir, SnapshotV
     if (fs::exists(fs::symlink_status(requested_output)))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Output directory must not exist: {}", output_dir);
 
-    auto snapshots = findSnapshots(input);
+    if (snapshot_prefix && snapshot_prefix->empty())
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Snapshot prefix must not be empty");
+    auto snapshots = findSnapshots(input, snapshot_prefix);
     if (snapshots.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "No snapshots found in {}", input.string());
     auto selected = snapshots.end();
-    if (!snapshot_prefix.empty())
+    if (snapshot_prefix)
     {
-        selected = snapshots.find(snapshot_prefix);
+        selected = snapshots.find(*snapshot_prefix);
         if (selected == snapshots.end())
-            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Snapshot prefix not found: {}", snapshot_prefix);
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Snapshot prefix not found: {}", *snapshot_prefix);
     }
     else
     {
@@ -336,8 +383,13 @@ downgradeSnapshot(const String & input_dir, const String & output_dir, SnapshotV
     writer.loadLatestSnapshot(restored, /*require_complete_state=*/true);
     publishDirectory(staging, output.string());
     published = true;
+    /// Report the canonical prefix of the object files actually written, so padded input
+    /// names (for example term 007) match the output names.
+    SnapObject output_identity(identity.create_time, identity.log_last_term, identity.log_last_index, 1);
+    auto output_name = output_identity.getObjectName();
+    auto output_prefix = output_name.substr(0, output_name.rfind('_'));
     return {
-        selected->first,
+        output_prefix,
         identity.log_last_term,
         identity.log_last_index,
         *source_version,
